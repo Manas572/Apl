@@ -13,14 +13,26 @@ const db = new sqlite3.Database('./database.sqlite', (err) => {
     } else {
         console.log("Connected to SQLite database.");
         
-        // 1. Auto-create the Users table
+        // 1. Auto-create the Users table (Updated for Assignment 12)
         db.run(`
             CREATE TABLE IF NOT EXISTS Users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
-                password TEXT NOT NULL
+                password TEXT NOT NULL,
+                fullName TEXT DEFAULT '',
+                email TEXT DEFAULT ''
             )
-        `);
+        `, () => {
+            // Safely alter table to add new columns if upgrading from previous assignment
+            db.all("PRAGMA table_info(Users)", (err, columns) => {
+                if (columns && !columns.some(c => c.name === 'fullName')) {
+                    db.run("ALTER TABLE Users ADD COLUMN fullName TEXT DEFAULT ''");
+                }
+                if (columns && !columns.some(c => c.name === 'email')) {
+                    db.run("ALTER TABLE Users ADD COLUMN email TEXT DEFAULT ''");
+                }
+            });
+        });
         
         // 2. Auto-create ConferenceSections table and insert data
         db.run(`
@@ -58,6 +70,7 @@ const db = new sqlite3.Database('./database.sqlite', (err) => {
         });
     }
 });
+
 // Middleware
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -115,6 +128,40 @@ app.get('/api/status', (req, res) => {
     else res.json({ loggedIn: false });
 });
 
+// 6. Get User Account Details (Assignment 12)
+app.get('/api/account', (req, res) => {
+    if (!req.session.user) return res.status(401).json({ error: "Not logged in" });
+    
+    db.get("SELECT username, fullName, email FROM Users WHERE username = ?", [req.session.user], (err, row) => {
+        if (err) return res.status(500).json({ error: "Database error" });
+        res.json(row);
+    });
+});
+
+// 7. Update User Account Details (Assignment 12)
+app.post('/api/account', (req, res) => {
+    if (!req.session.user) return res.status(401).json({ success: false, message: "Not logged in" });
+    
+    const { fullName, email, password } = req.body;
+    
+    let query = "UPDATE Users SET fullName = ?, email = ?";
+    let params = [fullName, email];
+
+    // Only update password if user typed a new one
+    if (password && password.trim() !== '') {
+        query += ", password = ?";
+        params.push(password);
+    }
+
+    query += " WHERE username = ?";
+    params.push(req.session.user);
+
+    db.run(query, params, function(err) {
+        if (err) return res.status(500).json({ success: false, message: "Database error" });
+        res.json({ success: true, message: "Account details updated successfully!" });
+    });
+});
+
 // --- FRONTEND (Single Page Application) ---
 app.get('/', (req, res) => {
     res.send(`
@@ -150,9 +197,10 @@ app.get('/', (req, res) => {
                 <a href="#Registration" class="hover:text-yellow-400 transition">Registration</a>
                 
                 <div id="desktop-auth-container" class="ml-4 pl-4 border-l border-blue-700">
-                    <button onclick="toggleModal()" id="btn-login" class="bg-yellow-500 text-blue-900 px-3 py-1 rounded hover:bg-yellow-400 transition">Login / Register</button>
+                    <button onclick="toggleModal('auth-modal')" id="btn-login" class="bg-yellow-500 text-blue-900 px-3 py-1 rounded hover:bg-yellow-400 transition">Login / Register</button>
                     <div id="user-profile" class="hidden flex items-center gap-3">
                         <span id="welcome-msg" class="text-yellow-300"></span>
+                        <button onclick="openAccountModal()" class="bg-blue-600 text-white px-3 py-1 rounded hover:bg-blue-500 transition border border-blue-400">My Account</button>
                         <button onclick="handleLogout()" class="bg-red-500 text-white px-3 py-1 rounded hover:bg-red-400 transition">Logout</button>
                     </div>
                 </div>
@@ -165,9 +213,10 @@ app.get('/', (req, res) => {
             <a href="#Important-Dates" onclick="closeMobile()">Dates</a>
             <hr class="border-blue-700">
             <div id="mobile-auth-container">
-                <button onclick="toggleModal(); closeMobile()" id="m-btn-login" class="text-yellow-400 text-left w-full">Login / Register</button>
+                <button onclick="toggleModal('auth-modal'); closeMobile()" id="m-btn-login" class="text-yellow-400 text-left w-full">Login / Register</button>
                 <div id="m-user-profile" class="hidden flex flex-col gap-2">
                     <span id="m-welcome-msg" class="text-yellow-300"></span>
+                    <button onclick="openAccountModal(); closeMobile()" class="text-blue-300 text-left">My Account</button>
                     <button onclick="handleLogout(); closeMobile()" class="text-red-400 text-left">Logout</button>
                 </div>
             </div>
@@ -185,9 +234,10 @@ app.get('/', (req, res) => {
             </div>
         </div>
     </footer>
+
     <div id="auth-modal" class="modal fixed inset-0 z-[100] items-center justify-center p-4">
         <div class="bg-white rounded-xl shadow-2xl w-full max-w-md p-6 relative">
-            <button onclick="toggleModal()" class="absolute top-4 right-4 text-gray-500 hover:text-black font-bold text-xl">&times;</button>
+            <button onclick="toggleModal('auth-modal')" class="absolute top-4 right-4 text-gray-500 hover:text-black font-bold text-xl">&times;</button>
             
             <h2 id="modal-title" class="text-2xl font-bold text-blue-900 mb-6 text-center">User Login</h2>
             
@@ -214,10 +264,42 @@ app.get('/', (req, res) => {
         </div>
     </div>
 
+    <div id="account-modal" class="modal fixed inset-0 z-[100] items-center justify-center p-4">
+        <div class="bg-white rounded-xl shadow-2xl w-full max-w-md p-6 relative">
+            <button onclick="toggleModal('account-modal')" class="absolute top-4 right-4 text-gray-500 hover:text-black font-bold text-xl">&times;</button>
+            
+            <h2 class="text-2xl font-bold text-blue-900 mb-6 text-center">My Account</h2>
+            
+            <form id="account-form" onsubmit="handleAccountUpdate(event)">
+                <div class="mb-4">
+                    <label class="block text-sm font-bold text-gray-700 mb-1">Username (Read Only)</label>
+                    <input type="text" id="acc-username" disabled class="w-full border border-gray-200 bg-gray-100 text-gray-500 p-2 rounded cursor-not-allowed">
+                </div>
+                <div class="mb-4">
+                    <label class="block text-sm font-bold text-gray-700 mb-1">Full Name</label>
+                    <input type="text" id="acc-fullname" class="w-full border border-gray-300 p-2 rounded focus:outline-none focus:border-blue-500" placeholder="Enter your full name">
+                </div>
+                <div class="mb-4">
+                    <label class="block text-sm font-bold text-gray-700 mb-1">Email Address</label>
+                    <input type="email" id="acc-email" class="w-full border border-gray-300 p-2 rounded focus:outline-none focus:border-blue-500" placeholder="Enter your email">
+                </div>
+                <div class="mb-6">
+                    <label class="block text-sm font-bold text-gray-700 mb-1">New Password (Optional)</label>
+                    <input type="password" id="acc-password" class="w-full border border-gray-300 p-2 rounded focus:outline-none focus:border-blue-500" placeholder="Leave blank to keep current">
+                </div>
+                
+                <p id="acc-error" class="text-red-500 text-sm mb-4 text-center hidden"></p>
+                <p id="acc-success" class="text-green-600 text-sm mb-4 text-center hidden"></p>
+
+                <button type="submit" class="w-full bg-yellow-500 text-blue-900 font-bold py-2 rounded hover:bg-yellow-400 transition">Save Changes</button>
+            </form>
+        </div>
+    </div>
+
     <script>
         let isLoginMode = true;
 
-        // 1. Fetch Content from Node.js / SQLite API
+        // 1. Fetch Content
         async function loadContent() {
             try {
                 const res = await fetch('/api/sections');
@@ -297,12 +379,11 @@ app.get('/', (req, res) => {
                 successEl.classList.remove('hidden');
                 if (isLoginMode) {
                     setTimeout(() => {
-                        toggleModal();
+                        toggleModal('auth-modal');
                         checkAuthStatus();
                         document.getElementById('auth-form').reset();
                     }, 1000);
                 } else {
-                    // Registration success, switch to login
                     setTimeout(() => toggleMode(), 1500);
                 }
             } else {
@@ -317,11 +398,61 @@ app.get('/', (req, res) => {
             checkAuthStatus();
         }
 
-        // 5. UI Helpers
-        function toggleModal() {
-            document.getElementById('auth-modal').classList.toggle('active');
-            document.getElementById('auth-error').classList.add('hidden');
-            document.getElementById('auth-success').classList.add('hidden');
+        // 5. Open Account Modal & Fetch Details
+        async function openAccountModal() {
+            const res = await fetch('/api/account');
+            if(res.ok) {
+                const data = await res.json();
+                document.getElementById('acc-username').value = data.username || '';
+                document.getElementById('acc-fullname').value = data.fullName || '';
+                document.getElementById('acc-email').value = data.email || '';
+                document.getElementById('acc-password').value = ''; // Leave password blank securely
+                
+                document.getElementById('acc-error').classList.add('hidden');
+                document.getElementById('acc-success').classList.add('hidden');
+                
+                toggleModal('account-modal');
+            } else {
+                alert("Please log in to view your account.");
+            }
+        }
+
+        // 6. Handle Account Update
+        async function handleAccountUpdate(e) {
+            e.preventDefault();
+            const fullName = document.getElementById('acc-fullname').value;
+            const email = document.getElementById('acc-email').value;
+            const password = document.getElementById('acc-password').value;
+
+            const errorEl = document.getElementById('acc-error');
+            const successEl = document.getElementById('acc-success');
+            errorEl.classList.add('hidden');
+            successEl.classList.add('hidden');
+
+            const res = await fetch('/api/account', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ fullName, email, password })
+            });
+            const result = await res.json();
+
+            if (result.success) {
+                successEl.innerText = result.message;
+                successEl.classList.remove('hidden');
+                setTimeout(() => toggleModal('account-modal'), 1500);
+            } else {
+                errorEl.innerText = result.message || "Failed to update account.";
+                errorEl.classList.remove('hidden');
+            }
+        }
+
+        // UI Helpers
+        function toggleModal(modalId) {
+            document.getElementById(modalId).classList.toggle('active');
+            if(modalId === 'auth-modal') {
+                document.getElementById('auth-error').classList.add('hidden');
+                document.getElementById('auth-success').classList.add('hidden');
+            }
         }
 
         function toggleMode() {
